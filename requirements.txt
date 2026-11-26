@@ -17,4 +17,4 @@ reportlab==5.0.0
 google-auth==2.55.1
 gspread==6.2.1
 langchain-huggingface==0.1.2
-sentence-transformers==6.3.0
+sentence-transformers==3.3.1
