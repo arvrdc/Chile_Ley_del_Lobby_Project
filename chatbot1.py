@@ -2,15 +2,14 @@ import streamlit as st
 import os
 from langchain_community.vectorstores import FAISS
 from langchain_core.messages import AIMessage, HumanMessage
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
-import google.generativeai as genai
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain.prompts import ChatPromptTemplate
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from dotenv import load_dotenv
-from langchain.chains import create_history_aware_retriever
-from langchain_core.prompts import MessagesPlaceholder
-from langchain.chains import create_retrieval_chain
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+# ✅ Correct imports for RAG chains
+from langchain.chains import create_history_aware_retriever, create_retrieval_chain
 from langchain.chains.combine_documents import create_stuff_documents_chain
+
 import re
 from deep_translator import GoogleTranslator
 import pandas as pd
@@ -28,6 +27,7 @@ from langchain_core.callbacks import UsageMetadataCallbackHandler
 import gspread
 from google.oauth2.service_account import Credentials
 import warnings
+from langchain_huggingface import HuggingFaceEmbeddings
 
 st.set_page_config(page_title="Chile-Chatbot", page_icon="assets/roche-logo.jpeg")
 
@@ -326,33 +326,66 @@ def generate_pdf_report(question, answer, relevant_docs, institution="", year=""
 st.cache_resource(show_spinner=False)
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
-def load_model():
-    primary_key = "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"
-    fallback_key = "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"
+# ── Model names (check the exact Gemini model ID in Google AI Studio) ──
+GEMINI_MODEL_NAME = "gemini-3.5-flash-lite"   # <-- placeholder, verify the exact ID
+NVIDIA_MODEL_NAME = "nvidia/nemotron-3.5-lightning-30b-a3b"
 
-    def build_llm(api_key):
-        return ChatNVIDIA(
-            model="nvidia/nemotron-3.5-lightning-30b-a3b",
-            nvidia_api_key=api_key,
-            temperature=0.2,
-            max_completion_tokens=70000,
-            top_p=0.7,
-            seed=42
-        )
+def _get_key(name):
+    """Reads a key from st.secrets first, then environment variables."""
+    try:
+        if name in st.secrets:
+            return st.secrets[name]
+    except Exception:
+        pass
+    return os.getenv(name)
 
-    primary_model = build_llm(primary_key)
-    fallback_model = build_llm(fallback_key)
-
-    # Embeddings stay on the primary key (used only for retrieval, not chat generation)
-    embeddings = NVIDIAEmbeddings(
-        model="nvidia/nemotron-3-embed-1b",
-        nvidia_api_key=primary_key,
-        truncate="END"
+def build_gemini_llm(api_key):
+    return ChatGoogleGenerativeAI(
+        model=GEMINI_MODEL_NAME,
+        google_api_key=api_key,
+        temperature=0.2,
+        top_p=0.9,
+        max_output_tokens=80000,
+        timeout=60,
+        max_retries=0,   # fail fast so we can switch to the next key/provider
     )
 
-    return primary_model, fallback_model, embeddings
+def build_nvidia_llm(api_key):
+    return ChatNVIDIA(
+        model=NVIDIA_MODEL_NAME,
+        nvidia_api_key=api_key,
+        temperature=0.2,
+        max_completion_tokens=70000,
+        top_p=0.9,
+        seed=42
+    )
 
-model, fallback_model, embeddings = load_model()
+@st.cache_resource(show_spinner=False)
+def load_model():
+    os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+
+    # Order matters: this is the order the API calls are tried
+    candidates = []
+    for label, key_name, builder in [
+        ("Gemini Primary",  "GEMINI_PRIMARY_API_KEY",  build_gemini_llm),
+        ("Gemini Fallback", "GEMINI_FALLBACK_API_KEY", build_gemini_llm),
+        ("NVIDIA Primary",  "NVIDIA_PRIMARY_API_KEY",  build_nvidia_llm),
+        ("NVIDIA Fallback", "NVIDIA_FALLBACK_API_KEY", build_nvidia_llm),
+    ]:
+        key = _get_key(key_name)
+        if key:  # skip silently if a key isn't configured
+            candidates.append((label, builder(key)))
+
+    if not candidates:
+        raise RuntimeError("No LLM API keys configured.")
+
+    embeddings = HuggingFaceEmbeddings(
+        model_name="intfloat/multilingual-e5-small",
+        model_kwargs={"device": "cpu"}
+    )
+    return candidates, embeddings
+
+llm_candidates, embeddings = load_model()
 
 def load_database(db_name):
     try:
@@ -550,8 +583,9 @@ if choice != "Home":
     vector_store = load_database(db_name)
 
     if vector_store:
-        primary_chain = get_conversational_chain(vector_store, model)
-        fallback_chain = get_conversational_chain(vector_store, fallback_model)
+
+        chains = [(label, get_conversational_chain(vector_store, llm))
+          for label, llm in llm_candidates]
 
         if "chat_history" not in st.session_state:
             st.session_state.chat_history = []
@@ -566,23 +600,23 @@ if choice != "Home":
                 "chat_history": st.session_state.chat_history,
             }
 
-            callback = UsageMetadataCallbackHandler()
-            try:
-                response = primary_chain.invoke(payload, config={"callbacks": [callback]})
-            except Exception as primary_error:
-                # st.warning(
-                #     f"⚠️ Primary NVIDIA API key failed ({primary_error}). "
-                #     "Retrying with backup API key..."
-                # )
+            response = None
+            callback = None
+            errors = []
+
+            for label, chain in chains:
+                callback = UsageMetadataCallbackHandler()  # fresh counter for each attempt
                 try:
-                    callback = UsageMetadataCallbackHandler()
-                    response = fallback_chain.invoke(payload, config={"callbacks": [callback]})
-                except Exception as fallback_error:
-                    # st.error(
-                    #     f"❌ Both NVIDIA API keys failed. "
-                    #     f"Primary error: {primary_error} | Fallback error: {fallback_error}"
-                    # )
-                    raise
+                    response = chain.invoke(payload, config={"callbacks": [callback]})
+                    print(f"✅ Answered using: {label}")
+                    break  # success, so don't try the remaining models
+                except Exception as e:
+                    errors.append(f"{label}: {e}")
+                    print(f"⚠️ {label} failed: {e}")
+                    continue  # try the next one
+
+            if response is None:
+                raise RuntimeError("All 4 API calls failed:\n" + "\n".join(errors))
 
             # ── Aggregate token usage across all LLM calls in the chain ──
             # (create_retrieval_chain calls the LLM twice: once for the
